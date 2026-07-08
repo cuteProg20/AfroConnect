@@ -4,6 +4,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { testConnection } from './config/database.js';
+import { initializeDatabase } from './scripts/initDatabase.js';
+
 
 // ES module compatibility
 const __filename = fileURLToPath(import.meta.url);
@@ -68,4 +70,10 @@ app.listen(PORT, () => {
   
   // Test database connection
   testConnection();
+
+  // Initialize database if needed
+  setTimeout(() => {
+    console.log('\n🔄 Checking database initialization...');
+    initializeDatabase();
+  }, 2000);
 });
