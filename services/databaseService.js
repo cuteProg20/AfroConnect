@@ -49,6 +49,26 @@ export const farmersDB = {
     }
   },
 
+  // Get farmers by crop and location
+  async getByCropAndLocation(cropType, location) {
+    try {
+      let query = supabase
+        .from('farmers')
+        .select('*')
+        .ilike('crop_type', `%${cropType}%`);
+
+      if (location) {
+        query = query.ilike('location', `%${location}%`);
+      }
+
+      const { data, error } = await query.limit(25);
+      if (error) throw error;
+      return { success: true, data: data || [] };
+    } catch (error) {
+      return { success: false, ...handleDatabaseError(error, 'fetching farmers by crop and location') };
+    }
+  },
+
   // Create new farmer
   async create(farmerData) {
     try {
@@ -130,6 +150,22 @@ export const buyersDB = {
       return { success: true, data };
     } catch (error) {
       return { success: false, ...handleDatabaseError(error, 'fetching buyer') };
+    }
+  },
+
+  // Get buyer by phone
+  async getByPhone(phone) {
+    try {
+      const { data, error } = await supabase
+        .from('buyers')
+        .select('*')
+        .eq('phone', phone)
+        .single();
+
+      if (error && error.code !== 'PGRST116') throw error;
+      return { success: true, data: error ? null : data };
+    } catch (error) {
+      return { success: false, ...handleDatabaseError(error, 'fetching buyer by phone') };
     }
   },
 
@@ -411,6 +447,7 @@ export const ussdSessionsDB = {
       const { data, error } = await supabaseAdmin
         .from('ussd_sessions')
         .upsert([{ ...sessionData, updated_at: new Date().toISOString() }])
+        .onConflict('session_id')
         .select()
         .single();
       

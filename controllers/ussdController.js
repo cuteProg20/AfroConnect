@@ -1,293 +1,852 @@
-import { ussdSessionsDB } from '../services/databaseService.js';
+import {
+  buyersDB,
+  farmersDB,
+  marketPricesDB,
+  transactionsDB,
+  ussdSessionsDB
+} from '../../../PROJECTs/AfroConnect/services/databaseService.js';
+import smsService from '../services/smsService.js';
 
-// In-memory session storage (in production, use Redis or database)
 const sessions = new Map();
 
-// USSD menu structure
-const menus = {
-  main: {
-    text: "Karibu AgriConnect Tanzania\n1. Jisajili kama Mkulima\n2. Jisajili kama Mnunuzi\n3. Bei za Soko\n4. Oda za Biashara\n5. Akaunti Yangu\n6. Msaada\n0. Ondoka",
-    options: ['1', '2', '3', '4', '5', '6', '0']
-  },
-  register_farmer: {
-    text: "Usajili wa Mkulima\n1. Jina lako\n2. Eneo lako\n3. Aina ya mazao\n0. Rudi nyuma",
-    options: ['1', '2', '3', '0']
-  },
-  register_buyer: {
-    text: "Usajili wa Mnunuzi\n1. Jina la biashara\n2. Eneo la biashara\n3. Aina ya biashara\n0. Rudi nyuma",
-    options: ['1', '2', '3', '0']
-  },
-  market_prices: {
-    text: "Bei za Soko (TSh kwa Kilo)\n1. Mahindi - 1,200\n2. Mchele - 2,500\n3. Maharage - 3,800\n4. Nyanya - 1,800\n5. Vitunguu - 2,200\n6. Karanga - 4,500\n0. Rudi nyuma",
-    options: ['1', '2', '3', '4', '5', '6', '0']
-  },
-  orders: {
-    text: "Oda za Biashara\n1. Tengeneza oda mpya\n2. Angalia oda zangu\n3. Oda zinazopatikana\n4. Historia ya oda\n0. Rudi nyuma",
-    options: ['1', '2', '3', '4', '0']
-  },
-  account: {
-    text: "Akaunti Yangu\n1. Salio la akaunti\n2. Historia ya miamala\n3. Taarifa za kibinafsi\n4. Badilisha nambari\n0. Rudi nyuma",
-    options: ['1', '2', '3', '4', '0']
-  },
-  help: {
-    text: "Msaada na Usaidizi\n1. Maelekezo ya matumizi\n2. Bei za huduma\n3. Mawasiliano\n4. Maswali yanayoulizwa sana\n0. Rudi nyuma",
-    options: ['1', '2', '3', '4', '0']
-  }
-};
+const CROPS = [
+  { key: 'mahindi', label: 'Mahindi' },
+  { key: 'mpunga', label: 'Mpunga' },
+  { key: 'maharage', label: 'Maharage' },
+  { key: 'alizeti', label: 'Alizeti' }
+];
 
-// Handle USSD requests
-const handleUSSD = async (req, res) => {
-  try {
-    const { sessionId, serviceCode, phoneNumber, text } = req.body;
-    
-    // Get or create session
-    let session = sessions.get(sessionId) || {
-      phoneNumber,
-      currentMenu: 'main',
-      userData: {},
-      step: 0
+const REGION_PAGES = [
+  ['Dodoma', 'Morogoro', 'Dar es Salaam', 'Mwanza', 'Arusha'],
+  ['Mbeya', 'Kilimanjaro', 'Tanga', 'Mtwara', 'Iringa']
+];
+
+const welcomeMenu = `Karibu AgriConnect Tanzania
+1. Jisajili kama Mkulima
+2. Jisajili kama Mnunuzi
+3. Bei za Soko
+4. Oda za Biashara
+5. Akaunti Yangu
+6. Msaada
+7. Ondoka`;
+
+const farmerMenu = `Karibu AgriConnect Mkulima
+1. Uza Mazao
+2. Oda za Biashara
+3. Akaunti Yangu
+4. Msaada
+5. Ondoka`;
+
+const buyerMenu = `Karibu AgriConnect Mnunuzi
+1. Bei za Soko
+2. Akaunti Yangu
+3. Msaada
+4. Ondoka`;
+
+function con(text) {
+  return `CON ${text}`;
+}
+
+function end(text) {
+  return `END ${text}`;
+}
+
+function createOrderNumber() {
+  const date = new Date();
+  const yyyymm = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}`;
+  const sequence = String(Date.now()).slice(-6);
+  return `AGC${yyyymm}${sequence}`;
+}
+
+function formatAmount(amount) {
+  return Number(amount).toLocaleString('en-US');
+}
+
+function positiveInteger(value) {
+  if (!/^\d+$/.test(String(value).trim())) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function cropFromSelection(input) {
+  const index = Number(input) - 1;
+  return CROPS[index] || null;
+}
+
+function cropMenuText() {
+  return `Chagua Zao
+${CROPS.map((crop, index) => `${index + 1}. ${crop.label}`).join('\n')}
+0. Rudi`;
+}
+
+function regionMenuText(pageIndex) {
+  const regions = REGION_PAGES[pageIndex];
+  const lines = regions.map((region, index) => `${index + 1}. ${region}`);
+  lines.push(pageIndex === 0 ? '6. Ifuatayo' : '6. Kurudi nyuma');
+  lines.push('0. Rudi');
+  return `Chagua Mkoa\n${lines.join('\n')}`;
+}
+
+async function loadSession(sessionId, phoneNumber) {
+  if (sessions.has(sessionId)) {
+    const session = sessions.get(sessionId);
+    if (session.phoneNumber === phoneNumber) return session;
+    return null;
+  }
+
+  const stored = await ussdSessionsDB.getBySessionId(sessionId);
+  if (stored.success && stored.data) {
+    if (stored.data.phone_number !== phoneNumber) return null;
+    const session = {
+      phoneNumber: stored.data.phone_number || phoneNumber,
+      currentMenu: stored.data.current_menu || 'main',
+      userData: stored.data.user_data || {},
+      step: stored.data.step || 0,
+      userType: stored.data.user_type || null,
+      history: stored.data.user_data?.history || []
     };
-    
-  let response = '';
-    let continueSession = true;
-    
-    // Parse user input
-    const inputs = text ? text.split('*') : [];
-    const lastInput = inputs[inputs.length - 1] || '';
-    
-    // Handle menu navigation
-    switch (session.currentMenu) {
-      case 'main':
-        response = handleMainMenu(lastInput, session);
-        break;
-      case 'register_farmer':
-        response = handleFarmerRegistration(lastInput, session);
-        break;
-      case 'register_buyer':
-        response = handleBuyerRegistration(lastInput, session);
-        break;
-      case 'market_prices':
-        response = handleMarketPrices(lastInput, session);
-        break;
-      case 'orders':
-        response = handleOrders(lastInput, session);
-        break;
-      case 'account':
-        response = handleAccount(lastInput, session);
-        break;
-      case 'help':
-        response = handleHelp(lastInput, session);
-        break;
-      default:
-        response = menus.main.text;
+    sessions.set(sessionId, session);
+    return session;
+  }
+
+  const session = {
+    phoneNumber,
+    currentMenu: 'main',
+    userData: {},
+    step: 0,
+    userType: null,
+    history: []
+  };
+  sessions.set(sessionId, session);
+  return session;
+}
+
+async function persistSession(sessionId, session) {
+  sessions.set(sessionId, session);
+  const userData = { ...session.userData, history: session.history || [] };
+  await ussdSessionsDB.upsert({
+    session_id: sessionId,
+    phone_number: session.phoneNumber,
+    current_menu: session.currentMenu,
+    user_data: userData,
+    step: session.step,
+    user_type: session.userType
+  });
+}
+
+async function resolveRegisteredRole(phoneNumber) {
+  const farmer = await farmersDB.getByPhone(phoneNumber);
+  if (farmer.success && farmer.data) {
+    return { role: 'farmer', record: farmer.data };
+  }
+
+  const buyer = await buyersDB.getByPhone(phoneNumber);
+  if (buyer.success && buyer.data) {
+    return { role: 'buyer', record: buyer.data };
+  }
+
+  return null;
+}
+
+function pushHistory(session) {
+  session.history = session.history || [];
+  if (session.history[session.history.length - 1] !== session.currentMenu) {
+    session.history.push(session.currentMenu);
+  }
+}
+
+function goBack(session) {
+  session.history = session.history || [];
+  const previous = session.history.pop();
+  if (previous) {
+    session.currentMenu = previous;
+    session.step = 0;
+  } else if (session.userType === 'farmer') {
+    session.currentMenu = 'farmer_menu';
+  } else if (session.userType === 'buyer') {
+    session.currentMenu = 'buyer_menu';
+  } else {
+    session.currentMenu = 'main';
+  }
+  return null;
+}
+
+async function handleMain(input, session) {
+  if (session.userType === 'farmer') {
+    session.currentMenu = 'farmer_menu';
+    return con(farmerMenu);
+  }
+  if (session.userType === 'buyer') {
+    session.currentMenu = 'buyer_menu';
+    return con(buyerMenu);
+  }
+
+  switch (input) {
+    case '1':
+      session.currentMenu = 'register_farmer_name';
+      session.step = 1;
+      return con('Usajili wa Mkulima\nIngiza jina lako:');
+    case '2':
+      session.currentMenu = 'register_buyer_name';
+      session.step = 1;
+      return con('Usajili wa Mnunuzi\nIngiza jina la biashara yako:');
+    case '3':
+      pushHistory(session);
+      session.currentMenu = 'market_crop';
+      return con(cropMenuText());
+    case '4':
+      pushHistory(session);
+      session.currentMenu = 'orders';
+      return con(`Oda za Biashara
+1. Oda mpya
+2. Oda zinazosubiri
+3. Oda zilizothibitishwa
+4. Oda zilizokamilika
+0. Rudi`);
+    case '5':
+      pushHistory(session);
+      session.currentMenu = 'account';
+      return con(`Akaunti Yangu
+1. Historia ya miamala
+2. Malipo yanayosubiri
+3. Ombi la kutoa fedha
+0. Rudi`);
+    case '6':
+      pushHistory(session);
+      session.currentMenu = 'help';
+      return con(`Msaada
+1. Jinsi ya kuuza mazao
+2. Jinsi ya kununua mazao
+3. Usaidizi wa malipo
+4. Wasiliana na huduma
+0. Rudi`);
+    case '7':
+    case '0':
+      return end('Asante kwa kutumia AgriConnect Tanzania!');
+    default:
+      return con(welcomeMenu);
+  }
+}
+
+async function handleFarmerRegistration(input, session) {
+  if (input === '0') {
+    session.currentMenu = 'main';
+    session.userData = {};
+    return con(welcomeMenu);
+  }
+  switch (session.currentMenu) {
+    case 'register_farmer_name':
+      if (!input.trim()) return con('Ingiza jina lako sahihi:');
+      session.userData.name = input.trim();
+      session.currentMenu = 'register_farmer_location';
+      return con('Ingiza eneo lako (mkoa/mji):');
+    case 'register_farmer_location':
+      if (!input.trim()) return con('Ingiza eneo sahihi (mkoa/mji):');
+      session.userData.location = input.trim();
+      session.currentMenu = 'register_farmer_crop';
+      return con(`Chagua aina ya mazao:\n${CROPS.map((crop, index) => `${index + 1}. ${crop.label}`).join('\n')}`);
+    case 'register_farmer_crop': {
+      const crop = cropFromSelection(input);
+      if (!crop) return con(`Chagua zao sahihi:\n${CROPS.map((item, index) => `${index + 1}. ${item.label}`).join('\n')}`);
+      session.userData.cropType = crop.label;
+      session.currentMenu = 'register_farmer_confirm';
+      return con(`Thibitisha Usajili
+Jina: ${session.userData.name}
+Eneo: ${session.userData.location}
+Zao: ${session.userData.cropType}
+1. Thibitisha
+2. Ghairi`);
+    }
+    case 'register_farmer_confirm':
+      if (input === '2') {
         session.currentMenu = 'main';
+        session.userData = {};
+        return con(welcomeMenu);
+      }
+      if (input !== '1') return con('Chagua 1 kuthibitisha au 2 kughairi.');
+      const result = await farmersDB.create({
+        name: session.userData.name,
+        phone: session.phoneNumber,
+        location: session.userData.location,
+        crop_type: session.userData.cropType,
+        farm_size: ''
+      });
+      if (!result.success) {
+        return con('Usajili haukukamilika. Jaribu tena.\n1. Jaribu tena\n2. Ghairi');
+      }
+      session.userType = 'farmer';
+      session.currentMenu = 'farmer_menu';
+      session.userData = {};
+      session.history = [];
+      try {
+        await smsService.sendSMS(
+          session.phoneNumber,
+          `Hongera, usajili wako kama mkulima umefanikiwa kwa AgriConnect Tanzania.`
+        );
+      } catch (error) {
+        console.error('Farmer welcome SMS failed:', error);
+      }
+      return con(farmerMenu);
+    default:
+      return con(welcomeMenu);
+  }
+}
+
+async function handleBuyerRegistration(input, session) {
+  if (input === '0') {
+    session.currentMenu = 'main';
+    session.userData = {};
+    return con(welcomeMenu);
+  }
+  switch (session.currentMenu) {
+    case 'register_buyer_name':
+      if (!input.trim()) return con('Ingiza jina la biashara yako:');
+      session.userData.name = input.trim();
+      session.currentMenu = 'register_buyer_location';
+      return con('Ingiza eneo la biashara (mkoa/mji):');
+    case 'register_buyer_location':
+      if (!input.trim()) return con('Ingiza eneo sahihi la biashara:');
+      session.userData.location = input.trim();
+      session.currentMenu = 'register_buyer_confirm';
+      return con(`Thibitisha Usajili
+Jina: ${session.userData.name}
+Eneo: ${session.userData.location}
+1. Thibitisha
+2. Ghairi`);
+    case 'register_buyer_confirm':
+      if (input === '2') {
+        session.currentMenu = 'main';
+        session.userData = {};
+        return con(welcomeMenu);
+      }
+      if (input !== '1') return con('Chagua 1 kuthibitisha au 2 kughairi.');
+      const result = await buyersDB.create({
+        name: session.userData.name,
+        phone: session.phoneNumber,
+        email: null,
+        location: session.userData.location,
+        business_type: '',
+        interested_crops: [],
+        payment_terms: ''
+      });
+      if (!result.success) {
+        return con('Usajili haukukamilika. Jaribu tena.\n1. Jaribu tena\n2. Ghairi');
+      }
+      session.userType = 'buyer';
+      session.currentMenu = 'buyer_menu';
+      session.userData = {};
+      session.history = [];
+      try {
+        await smsService.sendSMS(
+          session.phoneNumber,
+          'Hongera, usajili wako kama mnunuzi umefanikiwa kwa AgriConnect Tanzania.'
+        );
+      } catch (error) {
+        console.error('Buyer welcome SMS failed:', error);
+      }
+      return con(buyerMenu);
+    default:
+      return con(welcomeMenu);
+  }
+}
+
+async function handleFarmerMenu(input, session) {
+  switch (input) {
+    case '1':
+      pushHistory(session);
+      session.currentMenu = 'sell_crop';
+      return con(`Weka Mazao\n${cropMenuText()}`);
+    case '2':
+      pushHistory(session);
+      session.currentMenu = 'orders';
+      return con(`Oda za Biashara
+1. Oda mpya
+2. Oda zinazosubiri
+3. Oda zilizothibitishwa
+4. Oda zilizokamilika
+0. Rudi`);
+    case '3':
+      pushHistory(session);
+      session.currentMenu = 'account';
+      return con(`Akaunti Yangu
+1. Historia ya miamala
+2. Malipo yanayosubiri
+3. Ombi la kutoa fedha
+0. Rudi`);
+    case '4':
+      pushHistory(session);
+      session.currentMenu = 'help';
+      return con(`Msaada
+1. Jinsi ya kuuza mazao
+2. Jinsi ya kununua mazao
+3. Usaidizi wa malipo
+4. Wasiliana na huduma
+0. Rudi`);
+    case '5':
+    case '0':
+      return end('Asante kwa kutumia AgriConnect Tanzania!');
+    default:
+      return con(farmerMenu);
+  }
+}
+
+async function handleBuyerMenu(input, session) {
+  switch (input) {
+    case '1':
+      pushHistory(session);
+      session.currentMenu = 'buyer_crop';
+      session.userData.regionPage = 0;
+      return con(cropMenuText());
+    case '2':
+      pushHistory(session);
+      session.currentMenu = 'account';
+      return con(`Akaunti Yangu
+1. Historia ya miamala
+2. Malipo yanayosubiri
+3. Ombi la kutoa fedha
+0. Rudi`);
+    case '3':
+      pushHistory(session);
+      session.currentMenu = 'help';
+      return con(`Msaada
+1. Jinsi ya kuuza mazao
+2. Jinsi ya kununua mazao
+3. Usaidizi wa malipo
+4. Wasiliana na huduma
+0. Rudi`);
+    case '4':
+    case '0':
+      return end('Asante kwa kutumia AgriConnect Tanzania!');
+    default:
+      return con(buyerMenu);
+  }
+}
+
+async function handleSellProduce(input, session) {
+  switch (session.currentMenu) {
+    case 'sell_crop': {
+      const crop = cropFromSelection(input);
+      if (!crop) return con(`Chagua zao sahihi:\n${cropMenuText()}`);
+      session.userData.crop = crop.label;
+      session.currentMenu = 'sell_price';
+      return con('Weka Bei kwa Kilo\nWeka bei ya kilo moja kwa TZS.\nMfano: 1200');
     }
-    // Fallback if response is undefined or empty
-    if (!response || typeof response !== 'string') {
-      response = 'CON Samahani, chaguo si sahihi. Tafadhali jaribu tena.';
+    case 'sell_price': {
+      const price = positiveInteger(input);
+      if (!price) return con('Weka bei sahihi ya TZS kwa kila kilo.\nMfano: 1200');
+      session.userData.price = price;
+      session.currentMenu = 'sell_quantity';
+      return con('Weka Kiasi\nWeka kiasi kinachopatikana kwa kilo.\nMfano: 500');
     }
-    
-    // Check if session should end
-    if (lastInput === '0' && session.currentMenu === 'main') {
-      response = 'END Asante kwa kutumia AgriConnect Tanzania!';
-      continueSession = false;
-      sessions.delete(sessionId);
-    } else if (response.startsWith('END')) {
-      continueSession = false;
-      sessions.delete(sessionId);
-    } else {
-      // Update session
-      sessions.set(sessionId, session);
-      // Only prefix with CON if not already prefixed
-      if (!response.startsWith('CON') && !response.startsWith('END')) {
-        response = 'CON ' + response;
+    case 'sell_quantity': {
+      const quantity = positiveInteger(input);
+      if (!quantity) return con('Weka kiasi sahihi cha kilo.\nMfano: 500');
+      session.userData.quantity = quantity;
+      session.currentMenu = 'sell_confirm';
+      return con(`Thibitisha Taarifa
+Zao: ${session.userData.crop}
+Bei: TZS ${formatAmount(session.userData.price)} kwa kilo
+Kiasi: ${session.userData.quantity} KG
+1. Thibitisha
+2. Ghairi`);
+    }
+    case 'sell_confirm':
+      if (input === '2') {
+        session.currentMenu = 'farmer_menu';
+        session.userData = {};
+        return con(farmerMenu);
+      }
+      if (input !== '1') return con('Chagua 1 kuthibitisha au 2 kughairi.');
+
+      const farmer = await farmersDB.getByPhone(session.phoneNumber);
+      if (farmer.success && farmer.data) {
+        const updateResult = await farmersDB.update(farmer.data.id, {
+          crop_type: session.userData.crop,
+          farm_size: `${session.userData.quantity} kg @ TSh ${session.userData.price}/kg`
+        });
+        if (!updateResult.success) {
+          return con('Taarifa za zao hazikuhifadhiwa. Jaribu tena.');
+        }
+      }
+      session.currentMenu = 'farmer_menu';
+      const crop = session.userData.crop;
+      session.userData = {};
+      try {
+        await smsService.sendSMS(
+          session.phoneNumber,
+          `Hongera! Umefanikiwa kuweka ${crop} kwenye AgriConnect Tanzania.`
+        );
+      } catch (error) {
+        console.error('Produce listing SMS failed:', error);
+      }
+      return end('Hongera! Umefanikiwa kuweka zao lako kwenye AgriConnect Tanzania. Wanunuzi sasa wanaweza kuona zao lako na bei uliyoweka.');
+    default:
+      return con(farmerMenu);
+  }
+}
+
+async function handleBuyerSearch(input, session) {
+  switch (session.currentMenu) {
+    case 'buyer_crop': {
+      if (input === '5') {
+        return con(`Zao lingine halijawekwa kwenye menyu hii kwa sasa.\n${cropMenuText()}`);
+      }
+      const crop = cropFromSelection(input);
+      if (!crop) return con(cropMenuText());
+      session.userData.crop = crop.label;
+      session.userData.regionPage = 0;
+      session.currentMenu = 'buyer_region';
+      return con(regionMenuText(0));
+    }
+    case 'buyer_region':
+      if (input === '6') {
+        session.userData.regionPage = session.userData.regionPage === 0 ? 1 : 0;
+        return con(regionMenuText(session.userData.regionPage));
+      }
+      const regionIndex = Number(input) - 1;
+      const regionPage = session.userData.regionPage || 0;
+      const regions = REGION_PAGES[regionPage];
+      if (!regions[regionIndex]) return con(regionMenuText(regionPage));
+      session.userData.region = regions[regionIndex];
+      session.currentMenu = 'buyer_market';
+
+      const priceResult = await marketPricesDB.getAll();
+      const matchingPrices = priceResult.success
+        ? priceResult.data.filter((item) =>
+            String(item.crop_type).toLowerCase() === session.userData.crop.toLowerCase() &&
+            (!item.market_location ||
+              String(item.market_location).toLowerCase().includes(session.userData.region.toLowerCase()))
+          )
+        : [];
+
+      if (matchingPrices.length === 0) {
+        return con(`Hakuna zao la ${session.userData.crop} lililoripotiwa ${session.userData.region} kwa sasa.\n0. Rudi`);
+      }
+
+      const price = matchingPrices[0];
+      session.userData.price = Number(price.price);
+      const marketText = `${session.userData.crop} - TZS ${formatAmount(price.price)} kwa kilo
+Mkoa: ${session.userData.region}
+Inapatikana
+1. Weka kiasi cha kuagiza
+0. Rudi`;
+      return con(marketText);
+    case 'buyer_market':
+      if (input === '1') {
+        session.currentMenu = 'buyer_quantity';
+        return con('Weka Kiasi cha Kuagiza\nWeka kiasi kwa kilo.\nMfano: 500');
+      }
+      return con('Chagua 1 kuagiza au 0 kurudi.');
+    case 'buyer_quantity': {
+      const quantity = positiveInteger(input);
+      if (!quantity) return con('Weka kiasi sahihi cha kilo.\nMfano: 500');
+      session.userData.quantity = quantity;
+      session.currentMenu = 'buyer_confirm';
+      const total = quantity * session.userData.price;
+      session.userData.total = total;
+      return con(`Thibitisha Oda
+Zao: ${session.userData.crop}
+Mkoa: ${session.userData.region}
+Kiasi: ${quantity} KG
+Bei: TZS ${formatAmount(session.userData.price)} kwa kilo
+Jumla: TZS ${formatAmount(total)}
+1. Thibitisha
+2. Ghairi`);
+    }
+    case 'buyer_confirm':
+      if (input === '2') {
+        session.currentMenu = 'buyer_menu';
+        session.userData = {};
+        return con(buyerMenu);
+      }
+      if (input !== '1') return con('Chagua 1 kuthibitisha au 2 kughairi.');
+
+      const buyer = await buyersDB.getByPhone(session.phoneNumber);
+      const farmers = await farmersDB.getByCropAndLocation(
+        session.userData.crop,
+        session.userData.region
+      );
+      if (!buyer.success || !buyer.data) {
+        return con('Akaunti ya mnunuzi haijapatikana. Tafadhali jisajili tena.');
+      }
+
+      const orderNumber = createOrderNumber();
+      const farmerId = farmers.success && farmers.data.length > 0 ? farmers.data[0].id : null;
+      if (!farmerId) {
+        return con('Hakuna mkulima aliyeonekana kwa oda hii. Jaribu mkoa au zao lingine.');
+      }
+
+      const transaction = await transactionsDB.create({
+        farmer_id: farmerId,
+        buyer_id: buyer.data.id,
+        crop_type: session.userData.crop,
+        quantity: session.userData.quantity,
+        unit: 'kg',
+        price_per_unit: session.userData.price,
+        total_amount: session.userData.total,
+        currency: 'TSh',
+        delivery_date: null,
+        delivery_location: session.userData.region,
+        payment_method: 'mobile_money',
+        status: 'pending',
+        payment_status: 'pending',
+        notes: `USSD order ${orderNumber}; payment reference ${orderNumber}`
+      });
+
+      if (!transaction.success) {
+        return con('Oda haikuhifadhiwa. Jaribu tena baada ya muda.');
+      }
+
+      try {
+        await smsService.sendSMS(
+          session.phoneNumber,
+          `AgriConnect Tanzania: Oda yako imepokelewa kwa mafanikio. Namba ya Oda: ${orderNumber}. Kiasi: ${session.userData.quantity} KG. Jumla: TZS ${formatAmount(session.userData.total)}. Tumia namba hii kama kumbukumbu ya malipo.`
+        );
+      } catch (error) {
+        console.error('Buyer order SMS failed:', error);
+      }
+
+      session.currentMenu = 'buyer_menu';
+      session.userData = {};
+      return end(`Oda yako imepokelewa kwa mafanikio.
+Namba ya Oda: ${orderNumber}
+Tumia namba hii kama kumbukumbu ya malipo.`);
+    default:
+      return con(buyerMenu);
+  }
+}
+
+async function handleOrders(input, session) {
+  if (input === '0') {
+    goBack(session);
+    return con(session.userType === 'farmer' ? farmerMenu : session.userType === 'buyer' ? buyerMenu : welcomeMenu);
+  }
+
+  const statusMap = {
+    '1': 'pending',
+    '2': 'pending',
+    '3': 'confirmed',
+    '4': 'completed'
+  };
+  const status = statusMap[input];
+  if (!status) return con(`Oda za Biashara
+1. Oda mpya
+2. Oda zinazosubiri
+3. Oda zilizothibitishwa
+4. Oda zilizokamilika
+0. Rudi`);
+
+  let result;
+  if (session.userType === 'farmer') {
+    const farmer = await farmersDB.getByPhone(session.phoneNumber);
+    result = farmer.success && farmer.data
+      ? await transactionsDB.getAll({ farmerId: farmer.data.id, status })
+      : { success: true, data: [] };
+  } else if (session.userType === 'buyer') {
+    const buyer = await buyersDB.getByPhone(session.phoneNumber);
+    result = buyer.success && buyer.data
+      ? await transactionsDB.getAll({ buyerId: buyer.data.id, status })
+      : { success: true, data: [] };
+  } else {
+    result = { success: true, data: [] };
+  }
+
+  if (!result.success || !result.data.length) {
+    return end('Hakuna oda katika kundi hili kwa sasa.');
+  }
+
+  const lines = result.data.slice(0, 3).map((transaction, index) =>
+    `${index + 1}. ${transaction.crop_type} ${transaction.quantity}${transaction.unit || 'kg'} - ${transaction.status}`
+  );
+  return end(`Oda zako:\n${lines.join('\n')}`);
+}
+
+async function handleSimpleMenu(input, session) {
+  if (input === '0') {
+    goBack(session);
+    return con(session.userType === 'farmer' ? farmerMenu : session.userType === 'buyer' ? buyerMenu : welcomeMenu);
+  }
+
+  if (session.currentMenu === 'market_crop') {
+    if (input === '0') {
+      session.currentMenu = 'main';
+      return con(welcomeMenu);
+    }
+    const crop = cropFromSelection(input);
+    if (!crop) return con(cropMenuText());
+    const priceResult = await marketPricesDB.getAll();
+    const prices = priceResult.success
+      ? priceResult.data.filter((item) =>
+          String(item.crop_type).toLowerCase() === crop.key ||
+          String(item.crop_type).toLowerCase() === crop.label.toLowerCase()
+        )
+      : [];
+    if (!prices.length) return end(`Hakuna bei ya ${crop.label} iliyorekodiwa kwa sasa.`);
+    const lines = prices.slice(0, 3).map((item) =>
+      `${crop.label}: TZS ${formatAmount(item.price)} kwa kilo\nEneo: ${item.market_location || 'Hakijatajwa'}`
+    );
+    return end(lines.join('\n\n'));
+  }
+
+  if (session.currentMenu === 'account') {
+    switch (input) {
+      case '1':
+        return end('Historia ya miamala: hakukuwa na muamala uliorekodiwa katika kikao hiki.');
+      case '2':
+        return end('Malipo yanayosubiri: hakuna malipo yaliyorekodiwa.');
+      case '3':
+        return con('Ombi la kutoa fedha limeanza. Utatumiwa maelekezo kwa SMS.');
+      default:
+        return con(`Akaunti Yangu
+1. Historia ya miamala
+2. Malipo yanayosubiri
+3. Ombi la kutoa fedha
+0. Rudi`);
+    }
+  }
+
+  if (session.currentMenu === 'help') {
+    const helpText = {
+      '1': 'Ili kuuza mazao, chagua Uza Mazao kisha weka zao, bei na kiasi.',
+      '2': 'Ili kununua mazao, chagua Bei za Soko, kisha chagua zao na mkoa.',
+      '3': 'Malipo yanathibitishwa kwa namba ya oda. Wasiliana na msaada wa AgriConnect.',
+      '4': 'Huduma ya msaada: +255 123 456 789'
+    };
+    return helpText[input]
+      ? end(helpText[input])
+      : con(`Msaada
+1. Jinsi ya kuuza mazao
+2. Jinsi ya kununua mazao
+3. Usaidizi wa malipo
+4. Wasiliana na huduma
+0. Rudi`);
+  }
+
+  return con(welcomeMenu);
+}
+
+export const handleUSSD = async (req, res) => {
+  try {
+    const {
+      sessionId,
+      phoneNumber,
+      text
+    } = req.body;
+
+    if (!sessionId || !phoneNumber) {
+      return res.status(400).send(end('Samahani, taarifa za simu au kikao hazijakamilika.'));
+    }
+
+    const loadedSession = await loadSession(sessionId, phoneNumber);
+    if (!loadedSession) {
+    res.set('Content-Type', 'text/plain');
+    return res.send(end('Kikao hiki hakihusiani na nambari hii. Anzisha kikao kipya.'));
+    }
+    const session = loadedSession;
+    const inputs = text ? String(text).split('*') : [];
+    const lastInput = inputs[inputs.length - 1] || '';
+
+    if (!session.userType && session.currentMenu === 'main') {
+      const registered = await resolveRegisteredRole(phoneNumber);
+      if (registered) {
+        session.userType = registered.role;
+        session.userData = { record: registered.record };
+        session.currentMenu = registered.role === 'farmer' ? 'farmer_menu' : 'buyer_menu';
+        session.history = [];
       }
     }
-    
+
+    let response;
+
+    if (lastInput === '0' && session.currentMenu !== 'main' &&
+        !session.currentMenu.startsWith('register_') &&
+        session.currentMenu !== 'sell_price' &&
+        session.currentMenu !== 'sell_quantity' &&
+        session.currentMenu !== 'buyer_quantity') {
+      goBack(session);
+      response = con(
+        session.userType === 'farmer' ? farmerMenu :
+        session.userType === 'buyer' ? buyerMenu :
+        welcomeMenu
+      );
+    } else if (session.currentMenu === 'main') {
+      response = await handleMain(lastInput, session);
+    } else if (session.currentMenu.startsWith('register_farmer')) {
+      response = await handleFarmerRegistration(lastInput, session);
+    } else if (session.currentMenu.startsWith('register_buyer')) {
+      response = await handleBuyerRegistration(lastInput, session);
+    } else if (session.currentMenu === 'farmer_menu') {
+      response = await handleFarmerMenu(lastInput, session);
+    } else if (session.currentMenu === 'buyer_menu') {
+      response = await handleBuyerMenu(lastInput, session);
+    } else if (session.currentMenu.startsWith('sell_')) {
+      response = await handleSellProduce(lastInput, session);
+    } else if (session.currentMenu.startsWith('buyer_')) {
+      response = await handleBuyerSearch(lastInput, session);
+    } else if (session.currentMenu === 'orders') {
+      response = await handleOrders(lastInput, session);
+    } else {
+      response = await handleSimpleMenu(lastInput, session);
+    }
+
+    if (response?.startsWith('END')) {
+      sessions.delete(sessionId);
+      await ussdSessionsDB.delete(sessionId);
+    } else {
+      await persistSession(sessionId, session);
+      if (response && !response.startsWith('CON') && !response.startsWith('END')) {
+        response = con(response);
+      }
+    }
+
     res.set('Content-Type', 'text/plain');
-    res.send(response);
-    
+    return res.send(response);
   } catch (error) {
     console.error('USSD Error:', error);
     res.set('Content-Type', 'text/plain');
-    res.send('END Kuna hitilafu. Jaribu tena baadaye.');
+    return res.send(end('Kuna hitilafu. Jaribu tena baadaye.'));
   }
 };
 
-// Handle main menu
-function handleMainMenu(input, session) {
-  switch (input) {
-    case '1':
-      session.currentMenu = 'register_farmer';
-      return menus.register_farmer.text;
-    case '2':
-      session.currentMenu = 'register_buyer';
-      return menus.register_buyer.text;
-    case '3':
-      session.currentMenu = 'market_prices';
-      return menus.market_prices.text;
-    case '4':
-      session.currentMenu = 'orders';
-      return menus.orders.text;
-    case '5':
-      session.currentMenu = 'account';
-      return menus.account.text;
-    case '6':
-      session.currentMenu = 'help';
-      return menus.help.text;
-    case '0':
-      return 'END Asante kwa kutumia AgriConnect Tanzania!';
-    default:
-      return menus.main.text;
-  }
-}
-
-// Handle farmer registration
-function handleFarmerRegistration(input, session) {
-  switch (input) {
-    case '1':
-      return 'CON Ingiza jina lako:';
-    case '2':
-      return 'CON Ingiza eneo lako (mji/wilaya):';
-    case '3':
-      return 'CON Chagua aina ya mazao:\n1. Mahindi\n2. Mchele\n3. Maharage\n4. Nyanya\n5. Mengineyo';
-    case '0':
-      session.currentMenu = 'main';
-      return menus.main.text;
-    default:
-      return menus.register_farmer.text;
-  }
-}
-
-// Handle buyer registration
-function handleBuyerRegistration(input, session) {
-  switch (input) {
-    case '1':
-      return 'CON Ingiza jina la biashara yako:';
-    case '2':
-      return 'CON Ingiza eneo la biashara (mji/wilaya):';
-    case '3':
-      return 'CON Chagua aina ya biashara:\n1. Jumla\n2. Rejareja\n3. Kiwanda\n4. Mengineyo';
-    case '0':
-      session.currentMenu = 'main';
-      return menus.main.text;
-    default:
-      return menus.register_buyer.text;
-  }
-}
-
-// Handle market prices
-function handleMarketPrices(input, session) {
-  const prices = {
-    '1': 'Mahindi: TSh 1,200/kg (+5% kutoka wiki iliyopita)\nSoko: Kariakoo, Dar es Salaam',
-    '2': 'Mchele: TSh 2,500/kg (bei imara)\nSoko: Tandale, Dar es Salaam',
-    '3': 'Maharage: TSh 3,800/kg (+8% kutoka wiki iliyopita)\nSoko: Mwenge, Dar es Salaam',
-    '4': 'Nyanya: TSh 1,800/kg (-2% kutoka wiki iliyopita)\nSoko: Buguruni, Dar es Salaam',
-    '5': 'Vitunguu: TSh 2,200/kg (+3% kutoka wiki iliyopita)\nSoko: Ilala, Dar es Salaam',
-    '6': 'Karanga: TSh 4,500/kg (+12% kutoka wiki iliyopita)\nSoko: Temeke, Dar es Salaam'
-  };
-  
-  if (prices[input]) {
-    return 'END ' + prices[input] + '\n\nAsante kwa kutumia AgriConnect!';
-  } else if (input === '0') {
-    session.currentMenu = 'main';
-    return menus.main.text;
-  } else {
-    return menus.market_prices.text;
-  }
-}
-
-// Handle orders
-function handleOrders(input, session) {
-  switch (input) {
-    case '1':
-      return 'END Utaratibu wa kutengeneza oda unaendelezwa.\nTumia *150*00*4*1# kwa maelezo zaidi.';
-    case '2':
-      return 'END Oda zako:\n1. Mahindi 50kg - Inasubiri\n2. Mchele 30kg - Imekamilika\n\nAsante!';
-    case '3':
-      return 'END Oda zinazopatikana:\n1. Nyanya 100kg - TSh 180,000\n2. Maharage 25kg - TSh 95,000\n\nPiga *150*00*4*3# kuona zaidi.';
-    case '4':
-      return 'END Historia ya oda zako:\nJumla ya miamala: 15\nKiasi cha jumla: TSh 2,450,000\n\nAsante!';
-    case '0':
-      session.currentMenu = 'main';
-      return menus.main.text;
-    default:
-      return menus.orders.text;
-  }
-}
-
-// Handle account
-function handleAccount(input, session) {
-  switch (input) {
-    case '1':
-      return 'END Salio la Akaunti:\nSalio la sasa: TSh 275,000\nAkiba: TSh 150,000\nMikopo: TSh 0\n\nAsante!';
-    case '2':
-      return 'END Historia ya Miamala:\n1. Uuzaji wa mahindi - +TSh 120,000\n2. Ununuzi wa mbegu - -TSh 45,000\n3. Ada ya huduma - -TSh 5,000\n\nAsante!';
-    case '3':
-      return 'END Taarifa za Kibinafsi:\nJina: Mkulima Mzuri\nSimu: ' + session.phoneNumber + '\nEneo: Arusha\nMazao: Mahindi, Maharage\n\nAsante!';
-    case '4':
-      return 'CON Ingiza nambari mpya ya simu:';
-    case '0':
-      session.currentMenu = 'main';
-      return menus.main.text;
-    default:
-      return menus.account.text;
-  }
-}
-
-// Handle help
-function handleHelp(input, session) {
-  switch (input) {
-    case '1':
-      return 'END Maelekezo ya Matumizi:\n1. Piga *150*00#\n2. Chagua chaguo kutoka menyu\n3. Fuata maelekezo\n4. Maliza kwa kubonyeza 0\n\nAsante!';
-    case '2':
-      return 'END Bei za Huduma:\nUsajili: Bure\nUzalishaji wa oda: TSh 500\nMiamala: 2% ya kiasi\nSMS: TSh 50 kwa ujumbe\n\nAsante!';
-    case '3':
-      return 'END Mawasiliano:\nSimu: +255 123 456 789\nSMS: 15000\nBarua pepe: msaada@agriconnect.co.tz\nOfisi: Dar es Salaam, Tanzania\n\nAsante!';
-    case '4':
-      return 'END Maswali Yanayoulizwa Sana:\n1. Je, huduma ni bure? - Usajili ni bure\n2. Ninawezaje kuuza mazao? - Tumia menyu ya oda\n3. Bei zinabadilika lini? - Kila siku\n\nAsante!';
-    case '0':
-      session.currentMenu = 'main';
-      return menus.main.text;
-    default:
-      return menus.help.text;
-  }
-}
-
-// Get all USSD sessions
-const getUSSDSessions = async (req, res) => {
+export const getUSSDSessions = async (req, res) => {
   try {
+    const stored = await ussdSessionsDB.getAll();
+    if (stored.success) {
+      return res.json({
+        success: true,
+        sessions: stored.data,
+        count: stored.count
+      });
+    }
     const sessionData = Array.from(sessions.entries()).map(([id, data]) => ({
       sessionId: id,
       ...data
     }));
-    
-    res.json({
+    return res.json({
       success: true,
       sessions: sessionData,
       count: sessionData.length
     });
   } catch (error) {
     console.error('Error getting USSD sessions:', error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Error retrieving USSD sessions'
     });
   }
 };
 
-// Clear all USSD sessions
-const clearUSSDSessions = async (req, res) => {
+export const clearUSSDSessions = async (req, res) => {
   try {
     sessions.clear();
-    
-    res.json({
+    await ussdSessionsDB.clearAll();
+    return res.json({
       success: true,
       message: 'All USSD sessions cleared'
     });
   } catch (error) {
     console.error('Error clearing USSD sessions:', error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Error clearing USSD sessions'
     });
