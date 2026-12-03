@@ -4,7 +4,7 @@ import {
   marketPricesDB,
   transactionsDB,
   ussdSessionsDB
-} from '../../../PROJECTs/AfroConnect/services/databaseService.js';
+} from '../../services/databaseService.js';
 import smsService from '../services/smsService.js';
 
 const sessions = new Map();
