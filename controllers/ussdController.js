@@ -4,9 +4,9 @@ import {
   marketPricesDB,
   transactionsDB,
   ussdSessionsDB
-} from '../../services/databaseService.js';
+} from '../services/databaseService.js';
 
-import smsService from '../../services/smsService.js';
+import smsService from '../services/smsService.js';
 
 const sessions = new Map();
 
