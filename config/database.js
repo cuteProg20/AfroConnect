@@ -4,14 +4,31 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 // Supabase configuration
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_ANON_KEY;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const rawSupabaseUrl = process.env.SUPABASE_URL?.trim().replace(/^['"]|['"]$/g, '');
+const supabaseKey = process.env.SUPABASE_ANON_KEY?.trim().replace(/^['"]|['"]$/g, '');
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim().replace(/^['"]|['"]$/g, '');
 
-if (!supabaseUrl || !supabaseKey) {
+if (!rawSupabaseUrl || !supabaseKey) {
   console.error('Missing Supabase configuration. Please check your .env file.');
   console.error('Required variables: SUPABASE_URL, SUPABASE_ANON_KEY');
   process.exit(1);
+}
+
+let supabaseUrl = rawSupabaseUrl.replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
+try {
+  const parsedUrl = new URL(supabaseUrl);
+  if (parsedUrl.hostname === 'supabase.com' || parsedUrl.pathname !== '/') {
+    console.error(
+      `Invalid SUPABASE_URL (${parsedUrl.origin}${parsedUrl.pathname}): expected your Supabase Project API URL like https://<project-ref>.supabase.co (without /dashboard or extra paths).`
+    );
+  }
+} catch {
+  console.error(`Invalid SUPABASE_URL format: "${rawSupabaseUrl}"`);
+  process.exit(1);
+}
+
+if (!supabaseServiceKey) {
+  console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set; admin/USSD session writes may be blocked by RLS.');
 }
 
 // Create Supabase client for public operations
