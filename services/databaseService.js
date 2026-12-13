@@ -428,7 +428,7 @@ export const ussdSessionsDB = {
   // Get session by session ID
   async getBySessionId(sessionId) {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await supabaseAdmin
         .from('ussd_sessions')
         .select('*')
         .eq('session_id', sessionId)
@@ -446,8 +446,10 @@ export const ussdSessionsDB = {
     try {
       const { data, error } = await supabaseAdmin
         .from('ussd_sessions')
-        .upsert([{ ...sessionData, updated_at: new Date().toISOString() }])
-        .onConflict('session_id')
+        .upsert(
+          [{ ...sessionData, updated_at: new Date().toISOString() }],
+          { onConflict: 'session_id' }
+        )
         .select()
         .single();
       
@@ -478,7 +480,7 @@ export const ussdSessionsDB = {
   // Get all active sessions
   async getAll() {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await supabaseAdmin
         .from('ussd_sessions')
         .select('*')
         .order('updated_at', { ascending: false });

@@ -10,12 +10,25 @@ import smsService from '../services/smsService.js';
 
 const sessions = new Map();
 
+// Extended USSD session timeout (default: 15 minutes, configurable via env)
+const USSD_SESSION_TIMEOUT_MS = Number(process.env.USSD_SESSION_TIMEOUT_MS) || 15 * 60 * 1000;
+
 const CROPS = [
   { key: 'mahindi', label: 'Mahindi' },
   { key: 'mpunga', label: 'Mpunga' },
   { key: 'maharage', label: 'Maharage' },
   { key: 'alizeti', label: 'Alizeti' }
 ];
+
+const CROP_ALIASES = {
+  mpunga: ['mpunga', 'mchele'],
+  mchele: ['mchele', 'mpunga']
+};
+
+const REGION_MARKET_ALIASES = {
+  'dar es salaam': ['dar es salaam', 'kariakoo', 'tandale', 'buguruni', 'ilala', 'mwenge', 'temeke'],
+  kilimanjaro: ['kilimanjaro', 'moshi']
+};
 
 const REGION_PAGES = [
   ['Dodoma', 'Morogoro', 'Dar es Salaam', 'Mwanza', 'Arusha'],
@@ -74,6 +87,47 @@ function cropFromSelection(input) {
   return CROPS[index] || null;
 }
 
+function cropAliasesFor(cropName) {
+  const normalized = String(cropName || '').trim().toLowerCase();
+  return CROP_ALIASES[normalized] || [normalized];
+}
+
+function cropMatches(dbCropType, selectedCropName) {
+  const normalizedDb = String(dbCropType || '').trim().toLowerCase();
+  return cropAliasesFor(selectedCropName).includes(normalizedDb);
+}
+
+function locationMatchesRegion(marketLocation, region) {
+  if (!marketLocation) return true;
+  const normalizedLoc = String(marketLocation).toLowerCase();
+  const normalizedRegion = String(region || '').trim().toLowerCase();
+  const aliases = REGION_MARKET_ALIASES[normalizedRegion] || [normalizedRegion];
+  return aliases.some((alias) => normalizedLoc.includes(alias));
+}
+
+function parseTimestampMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function resolveSessionExpiresAt(storedRecord) {
+  const explicitExpires =
+    parseTimestampMs(storedRecord?.expires_at) ??
+    parseTimestampMs(storedRecord?.user_data?.expiresAt);
+  if (explicitExpires !== null) return explicitExpires;
+
+  const updatedMs = parseTimestampMs(storedRecord?.updated_at);
+  return updatedMs !== null ? updatedMs + USSD_SESSION_TIMEOUT_MS : Date.now() + USSD_SESSION_TIMEOUT_MS;
+}
+
+function isExpired(expiresAt) {
+  return typeof expiresAt === 'number' && Date.now() > expiresAt;
+}
+
 function cropMenuText() {
   return `Chagua Zao
 ${CROPS.map((crop, index) => `${index + 1}. ${crop.label}`).join('\n')}
@@ -91,23 +145,38 @@ function regionMenuText(pageIndex) {
 async function loadSession(sessionId, phoneNumber) {
   if (sessions.has(sessionId)) {
     const session = sessions.get(sessionId);
-    if (session.phoneNumber === phoneNumber) return session;
-    return null;
+    if (isExpired(session.expiresAt)) {
+      sessions.delete(sessionId);
+      await ussdSessionsDB.delete(sessionId);
+    } else {
+      if (session.phoneNumber === phoneNumber) {
+        session.expiresAt = Date.now() + USSD_SESSION_TIMEOUT_MS;
+        return session;
+      }
+      return null;
+    }
   }
 
   const stored = await ussdSessionsDB.getBySessionId(sessionId);
   if (stored.success && stored.data) {
-    if (stored.data.phone_number !== phoneNumber) return null;
-    const session = {
-      phoneNumber: stored.data.phone_number || phoneNumber,
-      currentMenu: stored.data.current_menu || 'main',
-      userData: stored.data.user_data || {},
-      step: stored.data.step || 0,
-      userType: stored.data.user_type || null,
-      history: stored.data.user_data?.history || []
-    };
-    sessions.set(sessionId, session);
-    return session;
+    const expiresAt = resolveSessionExpiresAt(stored.data);
+    if (isExpired(expiresAt)) {
+      await ussdSessionsDB.delete(sessionId);
+    } else {
+      if (stored.data.phone_number !== phoneNumber) return null;
+      const { history = [], expiresAt: _ignored, ...cleanUserData } = stored.data.user_data || {};
+      const session = {
+        phoneNumber: stored.data.phone_number || phoneNumber,
+        currentMenu: stored.data.current_menu || 'main',
+        userData: cleanUserData,
+        step: stored.data.step || 0,
+        userType: stored.data.user_type || null,
+        history,
+        expiresAt: Date.now() + USSD_SESSION_TIMEOUT_MS
+      };
+      sessions.set(sessionId, session);
+      return session;
+    }
   }
 
   const session = {
@@ -116,15 +185,21 @@ async function loadSession(sessionId, phoneNumber) {
     userData: {},
     step: 0,
     userType: null,
-    history: []
+    history: [],
+    expiresAt: Date.now() + USSD_SESSION_TIMEOUT_MS
   };
   sessions.set(sessionId, session);
   return session;
 }
 
 async function persistSession(sessionId, session) {
+  session.expiresAt = Date.now() + USSD_SESSION_TIMEOUT_MS;
   sessions.set(sessionId, session);
-  const userData = { ...session.userData, history: session.history || [] };
+  const userData = {
+    ...session.userData,
+    history: session.history || [],
+    expiresAt: session.expiresAt
+  };
   await ussdSessionsDB.upsert({
     session_id: sessionId,
     phone_number: session.phoneNumber,
@@ -133,6 +208,19 @@ async function persistSession(sessionId, session) {
     step: session.step,
     user_type: session.userType
   });
+}
+
+async function findMatchingFarmer(cropName, region) {
+  const cropTerms = cropAliasesFor(cropName);
+  for (const location of [region, null]) {
+    for (const cropTerm of cropTerms) {
+      const result = await farmersDB.getByCropAndLocation(cropTerm, location);
+      if (result.success && result.data.length > 0) {
+        return result.data[0];
+      }
+    }
+  }
+  return null;
 }
 
 async function resolveRegisteredRole(phoneNumber) {
@@ -514,9 +602,8 @@ async function handleBuyerSearch(input, session) {
       const priceResult = await marketPricesDB.getAll();
       const matchingPrices = priceResult.success
         ? priceResult.data.filter((item) =>
-            String(item.crop_type).toLowerCase() === session.userData.crop.toLowerCase() &&
-            (!item.market_location ||
-              String(item.market_location).toLowerCase().includes(session.userData.region.toLowerCase()))
+            cropMatches(item.crop_type, session.userData.crop) &&
+            locationMatchesRegion(item.market_location, session.userData.region)
           )
         : [];
 
@@ -563,19 +650,16 @@ Jumla: TZS ${formatAmount(total)}
       if (input !== '1') return con('Chagua 1 kuthibitisha au 2 kughairi.');
 
       const buyer = await buyersDB.getByPhone(session.phoneNumber);
-      const farmers = await farmersDB.getByCropAndLocation(
-        session.userData.crop,
-        session.userData.region
-      );
       if (!buyer.success || !buyer.data) {
         return con('Akaunti ya mnunuzi haijapatikana. Tafadhali jisajili tena.');
       }
 
       const orderNumber = createOrderNumber();
-      const farmerId = farmers.success && farmers.data.length > 0 ? farmers.data[0].id : null;
-      if (!farmerId) {
+      const matchedFarmer = await findMatchingFarmer(session.userData.crop, session.userData.region);
+      if (!matchedFarmer) {
         return con('Hakuna mkulima aliyeonekana kwa oda hii. Jaribu mkoa au zao lingine.');
       }
+      const farmerId = matchedFarmer.id;
 
       const transaction = await transactionsDB.create({
         farmer_id: farmerId,
@@ -677,10 +761,7 @@ async function handleSimpleMenu(input, session) {
     if (!crop) return con(cropMenuText());
     const priceResult = await marketPricesDB.getAll();
     const prices = priceResult.success
-      ? priceResult.data.filter((item) =>
-          String(item.crop_type).toLowerCase() === crop.key ||
-          String(item.crop_type).toLowerCase() === crop.label.toLowerCase()
-        )
+      ? priceResult.data.filter((item) => cropMatches(item.crop_type, crop.label))
       : [];
     if (!prices.length) return end(`Hakuna bei ya ${crop.label} iliyorekodiwa kwa sasa.`);
     const lines = prices.slice(0, 3).map((item) =>
@@ -813,18 +894,27 @@ export const getUSSDSessions = async (req, res) => {
   try {
     const stored = await ussdSessionsDB.getAll();
     if (stored.success) {
+      const activeSessions = stored.data.filter(
+        (item) => !isExpired(resolveSessionExpiresAt(item))
+      );
       return res.json({
         success: true,
-        sessions: stored.data,
-        count: stored.count
+        sessionTimeoutMs: USSD_SESSION_TIMEOUT_MS,
+        sessions: activeSessions,
+        count: activeSessions.length
       });
     }
-    const sessionData = Array.from(sessions.entries()).map(([id, data]) => ({
-      sessionId: id,
-      ...data
-    }));
+    const sessionData = [];
+    for (const [id, data] of sessions.entries()) {
+      if (isExpired(data.expiresAt)) {
+        sessions.delete(id);
+        continue;
+      }
+      sessionData.push({ sessionId: id, ...data });
+    }
     return res.json({
       success: true,
+      sessionTimeoutMs: USSD_SESSION_TIMEOUT_MS,
       sessions: sessionData,
       count: sessionData.length
     });
